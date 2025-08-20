@@ -1,0 +1,7 @@
+pandas
+requests
+beautifulsoup4
+lxml
+playwright
+python-dotenv
+openai

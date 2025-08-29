@@ -1,108 +1,181 @@
 import os
-from pathlib import Path
-import openai
 import json
-from typing import Optional, Tuple
+from typing import Tuple
 
-# Load environment variables from a .env file if present
+# --- API Client Imports & Configuration ---
+
+# Try to import ollama (local LLM).
+try:
+    import ollama
+except ImportError:
+    ollama = None
+    print("Warning: 'ollama' library not found. Local LLM calls will be skipped.")
+
+# Try to import Google Generative AI client (Gemini).
+try:
+    import google.generativeai as genai
+except ImportError:
+    genai = None
+    print("Warning: 'google-generativeai' library not found. Gemini fallback will be skipped.")
+
+# OpenAI client is configured directly.
+import openai
+
+# --- API Key Setup ---
+
+# Load environment variables from a .env file if python-dotenv is available
 try:
     from dotenv import load_dotenv
-    # Prefer a .env located next to this file or in the repo root
-    env_path = Path(__file__).with_name('.env')
-    if not env_path.exists():
-        # fallback to repository root .env
-        env_path = Path.cwd() / '.env'
-    load_dotenv(dotenv_path=env_path, override=False)
-except Exception:
-    # If python-dotenv is not installed, we continue — environment vars may be set externally
+    load_dotenv()
+except ImportError:
     pass
 
-# Load API key from environment
-openai.api_key = os.getenv("OPENAI_API_KEY")
-if openai.api_key is None:
-    print("Error: OPENAI_API_KEY environment variable not set. Please set it (e.g. in a .env file) and retry.")
-    raise EnvironmentError("Missing OPENAI_API_KEY")
+# Configure OpenAI API Key and instantiate the client
+try:
+    openai_api_key = os.getenv("OPENAI_API_KEY")
+    if not openai_api_key:
+        raise EnvironmentError("FATAL: OPENAI_API_KEY environment variable not set.")
+    # Instantiate the client with the new v1.x.x syntax
+    openai_client = openai.OpenAI(api_key=openai_api_key)
+except Exception as e:
+    print(f"Error configuring OpenAI client: {e}")
+    openai_client = None
 
 
-def extract_product_details(raw_text: str, group_name: str) -> Tuple[str, str]:
-    """
-    Send raw scraped text to OpenAI and return a tuple (detail, confidence).
-
-    The function instructs the model to respond with a single valid JSON object
-    containing two keys: 'detail' and 'confidence'. It parses that JSON and returns
-    the values. On any error (API or parsing), it returns ("", "Low").
-
-    Args:
-        raw_text: Raw textual content from the scraped product page.
-        group_name: Product group/category (e.g., 'OIL SEAL') to provide context for extraction.
-
-    Returns:
-        A tuple of (detail, confidence). Confidence is one of: 'High', 'Medium', 'Low'.
-    """
-
-    system_prompt = (
-        "You are an expert data extraction API. Your response must be a single, valid JSON object "
-        "with no additional commentary. The JSON object must contain two keys: 'detail' and 'confidence'."
-    )
-
-    user_prompt = (
-        f"Analyze the text for a '{group_name}'. Extract the specifications into the 'detail' key. "
-        "In the 'confidence' key, provide a score: 'High' if the text contains explicit specifications, "
-        "'Medium' if the specifications are inferred, and 'Low' if the text is ambiguous or irrelevant. "
-        "Respond ONLY with the JSON object.\n\nText:\n" + raw_text
-    )
-
+# Configure Gemini API Key
+GEMINI_CONFIGURED = False
+if genai:
     try:
-        response = openai.ChatCompletion.create(
-            model="gpt-4",
+        gemini_api_key = os.getenv("GOOGLE_API_KEY")
+        if gemini_api_key:
+            genai.configure(api_key=gemini_api_key)
+            GEMINI_CONFIGURED = True
+        else:
+            print("Warning: GOOGLE_API_KEY environment variable not set. Gemini fallback will be skipped.")
+    except Exception as e:
+        print(f"Warning: Error configuring Gemini API, it will be skipped. Details: {e}")
+
+# --- Private Helper Functions for API Calls ---
+
+def _call_ollama(model: str, prompt: str) -> str:
+    """Calls local Ollama LLM and requests JSON-formatted output."""
+    if not ollama:
+        return ""
+    try:
+        response = ollama.chat(
+            model=model,
+            messages=[{"role": "user", "content": prompt}],
+            options={"format": "json"}
+        )
+        return response['message']['content']
+    except Exception as e:
+        print(f"Ollama error: {e}")
+        return ""
+
+def _call_gemini(prompt: str) -> str:
+    """Calls Google Gemini and requests JSON-formatted output."""
+    if not GEMINI_CONFIGURED:
+        return ""
+    try:
+        generation_config = {"response_mime_type": "application/json"}
+        # CORRECTED MODEL NAME TO USE THE FREE TIER MODEL
+        model = genai.GenerativeModel('gemini-1.5-flash-latest', generation_config=generation_config)
+        response = model.generate_content(prompt)
+        return response.text
+    except Exception as e:
+        print(f"Gemini API error: {e}")
+        return ""
+
+def _call_openai(system_prompt: str, user_prompt: str) -> str:
+    """Calls OpenAI ChatCompletion using the new v1.x.x client."""
+    if not openai_client:
+        return ""
+    try:
+        # UPDATED SYNTAX FOR OPENAI >= 1.0.0
+        response = openai_client.chat.completions.create(
+            model="gpt-4-turbo",
+            response_format={"type": "json_object"},
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
             temperature=0.1,
-            max_tokens=512,
         )
-
-        content = response.choices[0].message.content.strip()
-
-        # Remove code fencing if present
-        if content.startswith("```"):
-            # find the last fence
-            parts = content.split("```")
-            # take the middle part(s)
-            if len(parts) >= 2:
-                # join any in-between parts
-                content = "\n".join(parts[1:-1]) if len(parts) > 2 else parts[1]
-            else:
-                content = content.strip('`\n')
-
-        # As a fallback, try to locate the first JSON object in the text
-        try:
-            parsed = json.loads(content)
-        except json.JSONDecodeError:
-            # attempt to extract substring between first '{' and last '}'
-            start = content.find('{')
-            end = content.rfind('}')
-            if start != -1 and end != -1 and end > start:
-                try:
-                    parsed = json.loads(content[start:end+1])
-                except Exception:
-                    print("Failed to parse JSON from model output.")
-                    return ("", "Low")
-            else:
-                print("No JSON object found in model output.")
-                return ("", "Low")
-
-        # Extract expected keys safely
-        detail = parsed.get('detail', '') if isinstance(parsed, dict) else ''
-        confidence = parsed.get('confidence', 'Low') if isinstance(parsed, dict) else 'Low'
-
-        # Normalize confidence
-        if confidence not in ('High', 'Medium', 'Low'):
-            confidence = str(confidence)
-
-        return (str(detail).strip(), str(confidence).strip())
-
+        return response.choices[0].message.content.strip()
     except Exception as e:
-        print(f"OpenAI API or parsing error: {e}")
-        return ("", "Low")
+        print(f"OpenAI API error: {e}")
+        return ""
+
+def _parse_llm_response(content: str, expected_key: str) -> Tuple[str, str]:
+    """
+    Safely parses a JSON string from an LLM, handles errors, and extracts values.
+    """
+    if not content:
+        return "", "Low"
+
+    try:
+        parsed = json.loads(content)
+        value = parsed.get(expected_key, '')
+        confidence = parsed.get('confidence', 'Low')
+        return str(value).strip(), str(confidence).strip()
+    except (json.JSONDecodeError, TypeError):
+        start = content.find('{')
+        end = content.rfind('}')
+        if start != -1 and end != -1 and end > start:
+            try:
+                clean_content = content[start:end+1]
+                parsed = json.loads(clean_content)
+                value = parsed.get(expected_key, '')
+                confidence = parsed.get('confidence', 'Low')
+                return str(value).strip(), str(confidence).strip()
+            except (json.JSONDecodeError, TypeError):
+                print("Failed to parse extracted JSON from model output.")
+                return "", "Low"
+    
+    print("No valid JSON object found in model output.")
+    return "", "Low"
+
+
+# --- Public Extraction Functions ---
+
+def extract_detail_from_text(raw_text: str, group_name: str) -> Tuple[str, str]:
+    """
+    Extracts product detail using a 3-tier AI fallback system: Ollama -> Gemini -> OpenAI.
+    """
+    system_prompt = "You are an expert data extraction API. Your response must be a single, valid JSON object with two keys: 'detail' and 'confidence'."
+    user_prompt = (
+        f"Analyze the text for a '{group_name}'. Extract the specifications into the 'detail' key. "
+        "In the 'confidence' key, provide a score: 'High' if the text contains explicit specifications, "
+        "'Medium' if inferred, and 'Low' if ambiguous. Respond ONLY with the JSON object.\n\nText:\n" + raw_text
+    )
+
+    # Tiered attempt: Ollama -> Gemini -> OpenAI
+    content = _call_ollama('llama3', user_prompt)
+    if not content:
+        content = _call_gemini(user_prompt)
+    if not content:
+        content = _call_openai(system_prompt, user_prompt)
+
+    return _parse_llm_response(content, 'detail')
+
+
+def extract_part_number_from_text(raw_text: str, brand_name: str, group_name: str) -> Tuple[str, str]:
+    """
+    Extracts a part number using a 3-tier AI fallback system: Ollama -> Gemini -> OpenAI.
+    """
+    system_prompt = "You are an expert data extraction API. Your response must be a single, valid JSON object with two keys: 'part_number' and 'confidence'."
+    user_prompt = (
+        f"Analyze the following text for a '{brand_name}' product in the '{group_name}' category. "
+        "Find the most likely manufacturer part number. In the 'confidence' key, provide a score: "
+        "'High' if the part number is explicitly stated, 'Medium' if inferred, and 'Low' if ambiguous. "
+        "Respond ONLY with the JSON object.\n\nText:\n" + raw_text
+    )
+
+    # Tiered attempt: Ollama -> Gemini -> OpenAI
+    content = _call_ollama('llama3', user_prompt)
+    if not content:
+        content = _call_gemini(user_prompt)
+    if not content:
+        content = _call_openai(system_prompt, user_prompt)
+
+    return _parse_llm_response(content, 'part_number')

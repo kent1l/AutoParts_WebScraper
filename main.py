@@ -1,10 +1,14 @@
 import time
 from typing import Optional
 
-import pandas as pd
+try:
+    import pandas as pd
+except ModuleNotFoundError:
+    print("Missing dependency: 'pandas' is not installed.\nPlease create/activate your virtualenv and run: pip install -r requirements.txt\nOr install pandas directly: pip install pandas")
+    raise
 
-from scraper import search_product_details
-from ai_processor import extract_product_details
+from scraper import search_product_info
+from ai_processor import extract_detail_from_text, extract_part_number_from_text
 
 
 def analyze_data(filepath: str) -> None:
@@ -38,67 +42,76 @@ def analyze_data(filepath: str) -> None:
     print("\nMissing Values:")
     print(df.isnull().sum())
 
-    # Select rows where 'detail' is null or empty
-    df_missing = df[df['detail'].isnull() | df['detail'].astype(str).str.strip().eq('')]
+    # Identify rows to fill
+    rows_to_fill_detail = df[df['detail'].isnull() | df['detail'].astype(str).str.strip().eq('')]
+    rows_to_fill_part_number = df[df['part_numbers'].isnull() | df['part_numbers'].astype(str).str.strip().eq('')]
 
-    # Queue for rows that need manual review
-    review_queue = []
+    successfully_fetched_rows = []
 
-    if df_missing.empty:
-        print("\nNo rows with missing 'detail' found.")
-        return
-
-    sample = df_missing.head(5)
-    print(f"\nTesting scraper on first {len(sample)} rows with missing 'detail':")
-
-    for i, (idx, row) in enumerate(sample.iterrows(), start=1):
+    # Process filling detail where part_numbers exist
+    print(f"\nProcessing {len(rows_to_fill_detail)} rows to fill 'detail' using part_numbers...")
+    for idx, row in rows_to_fill_detail.iterrows():
         part_numbers = str(row.get('part_numbers', ''))
         brand_name = str(row.get('brand_name', ''))
+        group_name = str(row.get('group_name', ''))
 
-        # If part_numbers contains multiple values separated by ';', use the first as the primary search term
-        part_number = part_numbers.split(';')[0].strip() if part_numbers else ''
-
-        print(f"\n[{i}] Processing part_number='{part_number}', brand_name='{brand_name}'")
-        scraped_text = search_product_details(part_number=part_number, brand_name=brand_name)
-
-        # Prepare report
-        print("\n--- REPORT ---")
-        print(f"Part Number: {part_number}")
-
-        if not scraped_text:
-            print("Raw scraped text: <no text extracted or error>")
-            print("Structured detail: <skipped>")
-            print("---------------\n")
-            time.sleep(2)
+        part_number = part_numbers.split(';')[0].strip() if part_numbers else None
+        if not part_number:
             continue
 
-        # Show raw scraped text (truncated)
-        print("Raw scraped text (truncated to 1000 chars):\n")
-        print(scraped_text[:1000])
+        print(f"\nProcessing index {idx} - part_number={part_number}")
+        scraped_text = search_product_info(brand_name=brand_name, group_name=group_name, part_number=part_number)
+        if not scraped_text:
+            print("No text found on trusted sites for this part.")
+            continue
 
-        # Pass raw text to AI for structured extraction
-        structured_detail, confidence = extract_product_details(raw_text=scraped_text, group_name=str(row.get('group_name', '')))
+        detail, confidence = extract_detail_from_text(raw_text=scraped_text, group_name=group_name)
+        print(f"Extracted detail='{detail}' (confidence={confidence})")
 
-        print("\nStructured detail from AI:")
-        print(f"Detail: {structured_detail if structured_detail else '<no structured detail returned>'}")
-        print(f"Confidence: {confidence}")
+        if confidence in ("High", "Medium") and detail:
+            row_copy = row.to_dict()
+            row_copy['detail'] = detail
+            row_copy['confidence'] = confidence
+            successfully_fetched_rows.append(row_copy)
+            print("Row added to successfully_fetched_rows.")
 
-        # Routing logic based on confidence
-        if confidence in ("High", "Medium") and structured_detail:
-            # Update the main DataFrame in memory
-            df.loc[idx, 'detail'] = structured_detail
-            print("Updated DataFrame in memory with structured detail.")
-        else:
-            # Add original row data plus index to review queue for manual verification
-            row_dict = row.to_dict()
-            row_dict['original_index'] = idx
-            review_queue.append(row_dict)
-            print("Added row to review queue for manual verification.")
-
-        print("---------------\n")
-
-        # Be polite to remote servers
         time.sleep(2)
+
+    # Process filling part_numbers where detail exists
+    print(f"\nProcessing {len(rows_to_fill_part_number)} rows to fill 'part_numbers' using detail...")
+    for idx, row in rows_to_fill_part_number.iterrows():
+        detail_val = str(row.get('detail', ''))
+        brand_name = str(row.get('brand_name', ''))
+        group_name = str(row.get('group_name', ''))
+
+        if not detail_val or detail_val.strip() == '':
+            continue
+
+        print(f"\nProcessing index {idx} - detail={detail_val}")
+        scraped_text = search_product_info(brand_name=brand_name, group_name=group_name, detail=detail_val)
+        if not scraped_text:
+            print("No text found on trusted sites for this detail.")
+            continue
+
+        part_number, confidence = extract_part_number_from_text(raw_text=scraped_text, brand_name=brand_name, group_name=group_name)
+        print(f"Extracted part_number='{part_number}' (confidence={confidence})")
+
+        if confidence in ("High", "Medium") and part_number:
+            row_copy = row.to_dict()
+            row_copy['part_numbers'] = part_number
+            row_copy['confidence'] = confidence
+            successfully_fetched_rows.append(row_copy)
+            print("Row added to successfully_fetched_rows.")
+
+        time.sleep(2)
+
+    # Finalize and save fetched rows
+    if successfully_fetched_rows:
+        fetched_df = pd.DataFrame(successfully_fetched_rows)
+        fetched_df.to_csv('fetched_rows.csv', index=False)
+        print(f"\nSaved {len(fetched_df)} successfully enriched rows to fetched_rows.csv")
+    else:
+        print("\nNo rows were successfully enriched.")
 
 
 if __name__ == "__main__":

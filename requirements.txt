@@ -5,3 +5,5 @@ lxml
 playwright
 python-dotenv
 openai
+ollama
+google-generativeai
